@@ -1,0 +1,106 @@
+================================================================================
+           COMPUTER NETWORK AND DATA COMMUNICATION (CNDC)
+           ASSIGNMENT #03 — PROTOCOL DESIGN DOCUMENT
+================================================================================
+
+1. PROTOCOL ARCHITECTURE & OVERVIEW
+--------------------------------------------------------------------------------
+This protocol defines a custom framing structure implemented at the Data Link 
+Layer (Layer 2) of the network stack. It provides synchronous frame boundaries,
+type multiplexing, and exact length identification over an unmanaged, stream-based 
+Bluetooth Serial RFCOMM Link profile (operating over virtual COM hardware lines).
+
+Since raw serial streams do not guarantee packet boundaries, this protocol handles 
+encapsulation (on transmission) and state-machine demultiplexing (on reception). 
+It ensures that text messages and binary file slices do not fragment or overlap.
+
+   +-----------------------------------------------------------------------+
+   |  Application Layer: Human Readable Chat / Raw Sliced File Bytes      |
+   +-----------------------------------------------------------------------+
+                                      |
+                                      v (Encapsulation via protocol.py)
+   +-----------------------------------------------------------------------+
+   |  Data Link Layer: Frame Header Generation (Type + Boundary Fields)    |
+   +-----------------------------------------------------------------------+
+                                      |
+                                      v (Byte Stream Data)
+   +-----------------------------------------------------------------------+
+   |  Physical Layer: Bluetooth Serial Link Interface (9600 Baud Rate)     |
+   +-----------------------------------------------------------------------+
+
+
+2. NETWORK BYTE ORDER & FIELD FORMATS
+--------------------------------------------------------------------------------
+All multi-byte integer values fields are encoded and packed strictly using 
+Big-Endian (Network Byte Order) byte arrangement to prevent byte-swapping 
+mismatches between varying processor architectures (e.g., x86 Laptop to ARM Mobile).
+
+Data fields utilize standard fixed-width mathematical primitive allocations:
+- uint8:  1-Byte unsigned integer (Values: 0 to 255)
+- uint32: 4-Byte unsigned integer (Values: 0 to 4,294,967,295)
+
+
+3. FRAME DESIGNS & BYTE LAYOUTS
+--------------------------------------------------------------------------------
+
+--------------------------------------------------------------------------------
+FRAME TYPE 0x01: REAL-TIME TEXT MESSAGE FRAME
+--------------------------------------------------------------------------------
+Purpose: Encapsulates normal conversational text messages sent across the app.
+Fixed Overhead Size: 9 Bytes
+
+ Byte Offset | Field Name     | Size (Bytes) | Data Type | Description
+-------------+----------------+--------------+-----------+----------------------
+ 0           | Packet Type    | 1            | uint8     | Fixed at 0x01
+ 1 - 4       | Timestamp      | 4            | uint32    | Unix Epoch timestamp
+ 5 - 8       | Payload Length | 4            | uint32    | Length of text (N)
+ 9 - (9+N-1) | Text Payload   | N            | char[]    | UTF-8 Encoded String
+
+--------------------------------------------------------------------------------
+FRAME TYPE 0x02: FILE TRANSFER METADATA SYNC FRAME
+--------------------------------------------------------------------------------
+Purpose: Dispatched once before file chunking begins to prepare remote buffers.
+Fixed Overhead Size: 9 Bytes
+
+ Byte Offset | Field Name     | Size (Bytes) | Data Type | Description
+-------------+----------------+--------------+-----------+----------------------
+ 0           | Packet Type    | 1            | uint8     | Fixed at 0x02
+ 1 - 4       | Total File Size| 4            | uint32    | Full size in bytes
+ 5 - 8       | Name Length    | 4            | uint32    | Length of filename (M)
+ 9 - (9+M-1) | Filename       | M            | char[]    | UTF-8 String (e.g. text.txt)
+
+--------------------------------------------------------------------------------
+FRAME TYPE 0x03: SEGMENTED BINARY DATA CHUNK FRAME
+--------------------------------------------------------------------------------
+Purpose: Carries fragmented data payloads of a file over the unmanaged connection.
+Fixed Overhead Size: 13 Bytes
+
+ Byte Offset | Field Name     | Size (Bytes) | Data Type | Description
+-------------+----------------+--------------+-----------+----------------------
+ 0           | Packet Type    | 1            | uint8     | Fixed at 0x03
+ 1 - 4       | Chunk Index    | 4            | uint32    | Sequence number (0-based)
+ 5 - 8       | Total Chunks   | 4            | uint32    | Total segments expected
+ 9 - 12      | Data Length    | 4            | uint32    | Size of chunk slice (L)
+ 13- (13+L-1)| Binary Payload | L            | byte[]    | Raw file fragment bytes
+
+
+4. RECEIVER MECHANICS & HYBRID FALLBACK FLOWCONTROL
+--------------------------------------------------------------------------------
+To satisfy both the custom framing constraints of the assignment and ensure fluid
+interoperability with consumer terminal apps (like Serial Bluetooth Terminal), the
+receiver module utilizes a strict conditional demultiplexing algorithm:
+
+1. READ FIRST BYTE: The worker loop pops the oldest singular byte waiting in the 
+   hardware serial buffer.
+2. HEADER MATCH:
+   - If the byte matches `0x01`, `0x02`, or `0x03`, it runs structural extraction.
+     It calculates exactly how many bytes remain to complete the frame based on
+     the fixed-width header length blocks, then reads them in a clean sweep.
+   - If the file transfer matches total expected chunks (`Chunk Index + 1 == Total`),
+     it commits the reassembled binary buffer array to the local disk.
+3. HYBRID FALLBACK: If the byte does not match a control byte, it defaults to a
+   plain text parsing routine. It pauses momentarily for transmission lag, reads the 
+   entire remaining buffer stream, and pipes it into the screen chat log as a raw
+   string. This effectively eliminates frame rejection errors when communicating
+   with basic software terminal applications.
+================================================================================
